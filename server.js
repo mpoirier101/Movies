@@ -1,5 +1,5 @@
 /**
- * Movies App - Node.js Server v3.3
+ * Movies App - Node.js Server
  * Cross-platform: Windows (UNC/mapped drive) + Linux (CIFS mount)
  * Added: persistent JSON cache, Move API, Refresh API
  */
@@ -8,6 +8,9 @@ const http = require("http");
 const fs   = require("fs");
 const path = require("path");
 const os   = require("os");
+
+// Single source of truth for the app version (shown in the browser title bar).
+const VERSION = "3.3";
 
 // ──────────────────────────────────────────────
 // CONFIG
@@ -110,6 +113,14 @@ function loadCache() {
     if (!fs.existsSync(CONFIG.cachePath)) return false;
     const raw = fs.readFileSync(CONFIG.cachePath, "utf8");
     CACHE = JSON.parse(raw);
+    // Backfill a lowercase search key for caches built by older versions.
+    for (const entries of Object.values(CACHE.files || {})) {
+      for (const entry of (entries || [])) {
+        if (typeof entry.nameLower !== "string" && typeof entry.name === "string") {
+          entry.nameLower = entry.name.toLowerCase();
+        }
+      }
+    }
     const total = Object.values(CACHE.files || {}).reduce((n, f) => n + f.length, 0);
     console.log(`[cache] Loaded from disk — ${(CACHE.folders||[]).length} folders, ${total} movies (built ${CACHE.builtAt || "unknown"})`);
     return true;
@@ -160,7 +171,7 @@ function scanFiles(category) {
         const basename = f.split(/[\\/]/).pop();
         const name     = basename.replace(/\.[^.]+$/, "");
         const poster   = posters.get(name.toLowerCase()) || null;
-        return { name, file: basename, category, poster };
+        return { name, nameLower: name.toLowerCase(), file: basename, category, poster };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
   } catch (e) {
@@ -288,7 +299,7 @@ function handleRequest(req, res) {
     if (query) {
       for (const folder of (CACHE.folders || [])) {
         for (const f of ((CACHE.files || {})[folder] || [])) {
-          if (f.name.toLowerCase().includes(query)) results.push(f);
+          if ((f.nameLower || f.name.toLowerCase()).includes(query)) results.push(f);
         }
       }
     }
@@ -513,14 +524,8 @@ function handleRequest(req, res) {
     }
     if (!((CACHE.files || {})[category] || []).some((movie) => movie.poster === posterFile)) return servePlaceholder(res);
     const imgPath = rootChild(category, posterFile);
-    if (!fs.existsSync(imgPath)) return servePlaceholder(res);
     const mimeType = MIME[path.extname(imgPath).toLowerCase()] || "image/jpeg";
-    fs.readFile(imgPath, (err, data) => {
-      if (err) { console.error("[poster]", err.message); return servePlaceholder(res); }
-      res.writeHead(200, { "Content-Type": mimeType, "Content-Length": data.length });
-      res.end(data);
-    });
-    return;
+    return servePoster(req, res, imgPath, mimeType);
   }
 
   // ── GET /api/debug?category=X ───────────────
@@ -533,10 +538,79 @@ function handleRequest(req, res) {
   if (!path.resolve(filePath).startsWith(staticRoot)) { res.writeHead(403); return res.end("Forbidden"); }
   if (!fs.existsSync(filePath))        { res.writeHead(404); return res.end("Not found"); }
 
+  // index.html gets the current server version injected into its <title>.
+  if (filePath === path.join(__dirname, "index.html")) {
+    return serveIndex(res);
+  }
+
   const mimeType = MIME[path.extname(filePath).toLowerCase()] || "text/plain";
   res.writeHead(200, { "Content-Type": mimeType });
   const stream = fs.createReadStream(filePath);
   stream.on("error", (e) => { console.error("[static]", e.message); if (!res.writableEnded) res.end(); });
+  stream.pipe(res);
+}
+
+/**
+ * Serve index.html with the server version injected into the <title>.
+ */
+function serveIndex(res) {
+  fs.readFile(path.join(__dirname, "index.html"), "utf8", (err, html) => {
+    if (err) {
+      console.error("[index]", err.message);
+      res.writeHead(500);
+      return res.end("Internal server error");
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    res.end(html.replace("__VERSION__", VERSION));
+  });
+}
+
+/**
+ * Stream a poster with HTTP caching.
+ * Posters are effectively immutable, so cache them for a year and keep
+ * ETag / Last-Modified as a fallback for hard refreshes or a replaced file.
+ */
+function servePoster(req, res, imgPath, mimeType) {
+  let stat;
+  try {
+    stat = fs.statSync(imgPath);
+  } catch (_) {
+    return servePlaceholder(res);
+  }
+
+  const lastModified = stat.mtime.toUTCString();
+  const etag = '"' + stat.size.toString(16) + "-" + Math.floor(stat.mtimeMs).toString(16) + '"';
+  const baseHeaders = {
+    "Content-Type": mimeType,
+    "Cache-Control": "public, max-age=31536000",
+    "ETag": etag,
+    "Last-Modified": lastModified,
+  };
+
+  // Serve a lightweight 304 when the client's cached copy is still valid.
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, baseHeaders);
+    return res.end();
+  }
+  if (!req.headers["if-none-match"] && req.headers["if-modified-since"]) {
+    const since = Date.parse(req.headers["if-modified-since"]);
+    const mtimeSec = Math.floor(stat.mtimeMs / 1000) * 1000;
+    if (!Number.isNaN(since) && since >= mtimeSec) {
+      res.writeHead(304, baseHeaders);
+      return res.end();
+    }
+  }
+
+  res.writeHead(200, { ...baseHeaders, "Content-Length": stat.size });
+  const stream = fs.createReadStream(imgPath);
+  stream.on("error", (err) => {
+    console.error("[poster]", err.message);
+    if (!res.headersSent) return servePlaceholder(res);
+    res.destroy();
+  });
   stream.pipe(res);
 }
 
